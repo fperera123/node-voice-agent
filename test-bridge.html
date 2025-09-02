@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bridge Audio Test</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 600px;
+            margin: 50px auto;
+            padding: 20px;
+            background-color: #f5f5f5;
+        }
+        .container {
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        .status {
+            padding: 10px;
+            border-radius: 5px;
+            margin: 10px 0;
+            font-weight: bold;
+        }
+        .status.connected { background-color: #d4edda; color: #155724; }
+        .status.disconnected { background-color: #f8d7da; color: #721c24; }
+        .status.recording { background-color: #d1ecf1; color: #0c5460; }
+        button {
+            padding: 12px 24px;
+            font-size: 16px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            margin: 5px;
+        }
+        .start { background-color: #28a745; color: white; }
+        .stop { background-color: #dc3545; color: white; }
+        .start:disabled, .stop:disabled {
+            background-color: #6c757d;
+            cursor: not-allowed;
+        }
+        .log {
+            background-color: #f8f9fa;
+            border: 1px solid #dee2e6;
+            padding: 10px;
+            height: 200px;
+            overflow-y: auto;
+            font-family: monospace;
+            font-size: 12px;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🎤 Bridge Audio Test</h1>
+        <p>Test the FreeSWITCH bridge by talking into your microphone and hearing agent responses.</p>
+        
+        <div id="status" class="status disconnected">
+            Disconnected
+        </div>
+        
+        <button id="startBtn" class="start">Start Test</button>
+        <button id="stopBtn" class="stop" disabled>Stop Test</button>
+        
+        <div class="log" id="log"></div>
+    </div>
+
+    <script>
+        let ws = null;
+        let mediaRecorder = null;
+        let audioContext = null;
+        let audioQueue = [];
+        let isPlaying = false;
+        
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const status = document.getElementById('status');
+        const log = document.getElementById('log');
+        
+        function updateStatus(message, className) {
+            status.textContent = message;
+            status.className = `status ${className}`;
+        }
+        
+        function addLog(message) {
+            const timestamp = new Date().toLocaleTimeString();
+            log.innerHTML += `[${timestamp}] ${message}<br>`;
+            log.scrollTop = log.scrollHeight;
+        }
+        
+        async function startTest() {
+            try {
+                updateStatus('Connecting...', 'recording');
+                addLog('Starting audio test...');
+                
+                // Connect to bridge WebSocket
+                ws = new WebSocket('ws://localhost:7443/fs');
+                
+                ws.onopen = async () => {
+                    updateStatus('Connected - Getting microphone...', 'recording');
+                    addLog('✓ Connected to bridge');
+                    
+                    try {
+                        // Get microphone access
+                        const stream = await navigator.mediaDevices.getUserMedia({
+                            audio: {
+                                sampleRate: 16000,
+                                channelCount: 1,
+                                echoCancellation: true,
+                                noiseSuppression: true
+                            }
+                        });
+                        
+                        await setupAudio(stream);
+                        
+                        updateStatus('🎤 Recording - Start talking!', 'connected');
+                        addLog('✓ Microphone active - start talking!');
+                        
+                        startBtn.disabled = true;
+                        stopBtn.disabled = false;
+                        
+                    } catch (err) {
+                        addLog('✗ Microphone access denied: ' + err.message);
+                        updateStatus('Microphone access denied', 'disconnected');
+                        ws.close();
+                    }
+                };
+                
+                ws.onmessage = (event) => {
+                    // Received audio from agent
+                    const audioData = event.data;
+                    // addLog(`← Received ${audioData.size} bytes from agent`);
+                    playAudioData(audioData);
+                };
+                
+                ws.onclose = () => {
+                    updateStatus('Disconnected', 'disconnected');
+                    addLog('Connection closed');
+                    cleanup();
+                };
+                
+                ws.onerror = (error) => {
+                    addLog('✗ WebSocket error: ' + error.message);
+                    updateStatus('Connection error', 'disconnected');
+                };
+                
+            } catch (error) {
+                addLog('✗ Failed to start: ' + error.message);
+                updateStatus('Failed to start', 'disconnected');
+            }
+        }
+        
+        async function setupAudio(stream) {
+            // Create audio context at 16kHz for direct PCM processing
+            audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                sampleRate: 16000
+            });
+            
+            // Resume audio context (required by browsers)
+            if (audioContext.state === 'suspended') {
+                await audioContext.resume();
+                addLog('✓ Audio context resumed');
+            }
+            
+            // Create audio source from microphone stream
+            const source = audioContext.createMediaStreamSource(stream);
+            
+            // Create script processor for real-time audio processing
+            const processor = audioContext.createScriptProcessor(1024, 1, 1);
+            
+            processor.onaudioprocess = (event) => {
+                const inputBuffer = event.inputBuffer;
+                const inputData = inputBuffer.getChannelData(0);
+                
+                // Convert float32 to int16 PCM
+                const pcmData = convertToPCM16FromFloat32(inputData);
+                
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(pcmData);
+                    // addLog(`→ Sent ${pcmData.byteLength} bytes to bridge`);
+                }
+            };
+            
+            // Connect the audio graph
+            source.connect(processor);
+            processor.connect(audioContext.destination);
+            
+            // Store processor for cleanup
+            mediaRecorder = processor;
+        }
+        
+        function convertToPCM16FromFloat32(float32Array) {
+            // Convert float32 audio to int16 PCM
+            const pcm16 = new Int16Array(float32Array.length);
+            
+            for (let i = 0; i < float32Array.length; i++) {
+                // Convert float (-1 to 1) to int16 (-32768 to 32767)
+                pcm16[i] = Math.max(-32768, Math.min(32767, float32Array[i] * 32767));
+            }
+            
+            return pcm16.buffer;
+        }
+        
+        // Professional audio buffer management
+        let audioBufferQueue = [];
+        let isCurrentlyPlaying = false;
+        let nextScheduledTime = 0;
+        let lastAudioTime = 0;
+        let silenceTimeout = null;
+        
+        const MIN_BUFFER_MS = 200; // Wait 200ms before starting playback
+        const MAX_SILENCE_MS = 300; // If no audio for 300ms, flush buffer
+        
+        async function playAudioData(audioBlob) {
+            try {
+                const arrayBuffer = await audioBlob.arrayBuffer();
+                
+                if (arrayBuffer.byteLength === 0 || !audioContext) {
+                    return;
+                }
+                
+                // Convert PCM16 to AudioBuffer
+                const sampleCount = arrayBuffer.byteLength / 2;
+                const audioBuffer = audioContext.createBuffer(1, sampleCount, 16000);
+                const channelData = audioBuffer.getChannelData(0);
+                const pcm16 = new Int16Array(arrayBuffer);
+                
+                for (let i = 0; i < pcm16.length; i++) {
+                    channelData[i] = pcm16[i] / 32768.0;
+                }
+                
+                // Add to buffer queue
+                audioBufferQueue.push(audioBuffer);
+                lastAudioTime = Date.now();
+                
+                // Clear any pending silence timeout
+                if (silenceTimeout) {
+                    clearTimeout(silenceTimeout);
+                    silenceTimeout = null;
+                }
+                
+                // Start playing if we have enough buffered
+                if (!isCurrentlyPlaying && shouldStartPlaying()) {
+                    startBufferedPlayback();
+                }
+                
+                // Set timeout to flush remaining audio if silence
+                silenceTimeout = setTimeout(() => {
+                    if (audioBufferQueue.length > 0) {
+                        addLog(`🔄 Flushing ${audioBufferQueue.length} remaining chunks due to silence`);
+                        startBufferedPlayback();
+                    }
+                }, MAX_SILENCE_MS);
+                
+            } catch (error) {
+                addLog('Audio processing error: ' + error.message);
+            }
+        }
+        
+        function shouldStartPlaying() {
+            // Calculate total buffered duration
+            const totalDuration = audioBufferQueue.reduce((sum, buf) => sum + buf.duration, 0);
+            const bufferedMs = totalDuration * 1000;
+            
+            // Start if we have enough buffer OR agent seems done talking
+            return bufferedMs >= MIN_BUFFER_MS || 
+                   (audioBufferQueue.length >= 5) ||
+                   (Date.now() - lastAudioTime > MAX_SILENCE_MS / 2);
+        }
+        
+        function startBufferedPlayback() {
+            if (audioBufferQueue.length === 0) {
+                isCurrentlyPlaying = false;
+                return;
+            }
+            
+            isCurrentlyPlaying = true;
+            
+            // Combine all queued buffers into one
+            const totalSamples = audioBufferQueue.reduce((sum, buf) => sum + buf.length, 0);
+            const combinedBuffer = audioContext.createBuffer(1, totalSamples, 16000);
+            const combinedData = combinedBuffer.getChannelData(0);
+            
+            let offset = 0;
+            audioBufferQueue.forEach(buffer => {
+                const bufferData = buffer.getChannelData(0);
+                combinedData.set(bufferData, offset);
+                offset += buffer.length;
+            });
+            
+            // Clear the queue
+            const chunkCount = audioBufferQueue.length;
+            audioBufferQueue = [];
+            
+            // Create source and play
+            const source = audioContext.createBufferSource();
+            source.buffer = combinedBuffer;
+            
+            const gainNode = audioContext.createGain();
+            gainNode.gain.value = 1.0;
+            
+            source.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+            
+            // Schedule seamless playback
+            const currentTime = audioContext.currentTime;
+            if (nextScheduledTime <= currentTime) {
+                nextScheduledTime = currentTime + 0.01; // Small delay to prevent glitches
+            }
+            
+            source.start(nextScheduledTime);
+            nextScheduledTime += combinedBuffer.duration;
+            
+            addLog(`🔊 Playing combined audio: ${chunkCount} chunks, ${combinedBuffer.duration.toFixed(3)}s`);
+            
+            // When done, check if more audio arrived
+            source.onended = () => {
+                isCurrentlyPlaying = false;
+                if (audioBufferQueue.length > 0) {
+                    setTimeout(startBufferedPlayback, 10); // Small delay
+                }
+            };
+        }
+        
+        function processBufferedAudio() {
+            // Check if we should wait for more chunks
+            if (Date.now() - lastChunkTime < BUFFER_TIMEOUT && audioChunks.length < 5) {
+                setTimeout(processBufferedAudio, 20);
+                return;
+            }
+            
+            if (audioChunks.length === 0) {
+                isPlaying = false;
+                return;
+            }
+            
+            // Combine all buffered chunks
+            let totalSamples = 0;
+            audioChunks.forEach(chunk => totalSamples += chunk.length);
+            
+            if (totalSamples === 0) {
+                isPlaying = false;
+                return;
+            }
+            
+            // Create combined audio buffer
+            const combinedBuffer = audioContext.createBuffer(1, totalSamples, 16000);
+            const channelData = combinedBuffer.getChannelData(0);
+            
+            let offset = 0;
+            audioChunks.forEach(chunk => {
+                for (let i = 0; i < chunk.length; i++) {
+                    channelData[offset + i] = chunk[i] / 32768.0;
+                }
+                offset += chunk.length;
+            });
+            
+            // Clear processed chunks
+            audioChunks = [];
+            
+            // Play the combined buffer
+            const source = audioContext.createBufferSource();
+            source.buffer = combinedBuffer;
+            
+            const gainNode = audioContext.createGain();
+            gainNode.gain.value = 0.8;
+            
+            source.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+            
+            const currentTime = audioContext.currentTime;
+            if (nextPlayTime <= currentTime) {
+                nextPlayTime = currentTime;
+            }
+            
+            source.start(nextPlayTime);
+            nextPlayTime += combinedBuffer.duration;
+            
+            addLog(`🔊 Playing combined buffer: ${totalSamples} samples (${combinedBuffer.duration.toFixed(3)}s)`);
+            
+            // Continue processing if more chunks arrive
+            source.onended = () => {
+                if (audioChunks.length > 0) {
+                    processBufferedAudio();
+                } else {
+                    isPlaying = false;
+                }
+            };
+        }
+        
+        function playNextAudio() {
+            if (audioQueue.length === 0) {
+                isPlaying = false;
+                return;
+            }
+            
+            isPlaying = true;
+            const audioBuffer = audioQueue.shift();
+            
+            // Create buffer source
+            const source = audioContext.createBufferSource();
+            source.buffer = audioBuffer;
+            
+            // Add gain control for cleaner audio
+            const gainNode = audioContext.createGain();
+            gainNode.gain.value = 0.8; // Slightly reduce volume to prevent clipping
+            
+            // Connect: source -> gain -> destination
+            source.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+            
+            // Schedule seamless playback
+            const currentTime = audioContext.currentTime;
+            if (nextPlayTime <= currentTime) {
+                nextPlayTime = currentTime;
+            }
+            
+            source.start(nextPlayTime);
+            nextPlayTime += audioBuffer.duration;
+            
+            // Queue next audio when this one finishes
+            source.onended = () => {
+                playNextAudio();
+            };
+            
+            addLog(`▶ Playing ${audioBuffer.length} samples (${audioBuffer.duration.toFixed(3)}s)`);
+        }
+        
+        function stopTest() {
+            addLog('Stopping test...');
+            cleanup();
+            updateStatus('Disconnected', 'disconnected');
+        }
+        
+        function cleanup() {
+            // Clear audio queue and reset playback state
+            audioQueue = [];
+            audioChunks = [];
+            audioBufferQueue = [];
+            isPlaying = false;
+            isCurrentlyPlaying = false;
+            nextPlayTime = 0;
+            nextScheduledTime = 0;
+            
+            if (silenceTimeout) {
+                clearTimeout(silenceTimeout);
+                silenceTimeout = null;
+            }
+            
+            if (mediaRecorder) {
+                // Disconnect processor node
+                try {
+                    mediaRecorder.disconnect();
+                } catch (e) {}
+            }
+            
+            if (ws) {
+                ws.close();
+            }
+            
+            if (audioContext && audioContext.state !== 'closed') {
+                audioContext.close();
+            }
+            
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+        }
+        
+        startBtn.onclick = startTest;
+        stopBtn.onclick = stopTest;
+        
+        // Cleanup on page unload
+        window.addEventListener('beforeunload', cleanup);
+    </script>
+</body>
+</html>
