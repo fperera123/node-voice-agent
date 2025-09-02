@@ -1,9 +1,7 @@
-import { createServer as createHttpServer } from 'http';
-import { createServer as createHttpsServer } from 'https';
+import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
-import { createClient } from '@deepgram/sdk';
+import { createClient, AgentEvents } from '@deepgram/sdk';
 import * as dotenv from 'dotenv';
-import * as fs from 'fs';
 
 dotenv.config();
 
@@ -17,33 +15,28 @@ if (!DEEPGRAM_API_KEY) {
 // Audio configuration - must match FreeSWITCH format
 const AUDIO_CONFIG = {
   encoding: 'linear16' as const,
-  sample_rate: 8000,
+  sample_rate: 16000,
   channels: 1,
   bytes_per_sample: 2
 };
 
 const deepgram = createClient(DEEPGRAM_API_KEY);
 
-// Create HTTP server for WebSocket upgrade (ngrok handles SSL termination)
-const server = createHttpServer();
-
+// Create HTTP server for WebSocket upgrade
+const server = createServer();
 const wss = new WebSocketServer({ 
   server, 
   path: '/fs',
   perMessageDeflate: false  // Disable compression for audio streaming
 });
 
-// Connection state interface
-interface ConnectionState {
+// Track active connections
+const connections = new Map<string, {
   fsSocket: any;
   dgAgent: any;
   agentReady: boolean;
   startTime: number;
-  keepAliveInterval?: NodeJS.Timeout;
-}
-
-// Track active connections
-const connections = new Map<string, ConnectionState>();
+}>();
 
 wss.on('connection', async (fsSocket, req) => {
   const connectionId = `${req.socket.remoteAddress}:${req.socket.remotePort}:${Date.now()}`;
@@ -52,7 +45,7 @@ wss.on('connection', async (fsSocket, req) => {
   // Create Deepgram agent connection
   const dgAgent = deepgram.agent();
   
-  const connectionState: ConnectionState = {
+  const connectionState = {
     fsSocket,
     dgAgent,
     agentReady: false,
@@ -62,14 +55,14 @@ wss.on('connection', async (fsSocket, req) => {
   connections.set(connectionId, connectionState);
 
   // Setup Deepgram agent event handlers
-  dgAgent.on('open', () => {
+  dgAgent.on(AgentEvents.Open, () => {
     console.log(`Deepgram agent connected for ${connectionId}`);
   });
 
   dgAgent.on('Welcome', (data: any) => {
     console.log(`Agent welcome for ${connectionId}:`, data);
     
-    // Configure agent with audio settings matching FreeSWITCH (v1 API format)
+    // Configure agent with audio settings matching FreeSWITCH
     dgAgent.configure({
       audio: {
         input: {
@@ -78,11 +71,12 @@ wss.on('connection', async (fsSocket, req) => {
         },
         output: {
           encoding: AUDIO_CONFIG.encoding,
-          container: 'none',
-          sample_rate: AUDIO_CONFIG.sample_rate
+          sample_rate: AUDIO_CONFIG.sample_rate,
+          container: 'none'
         }
       },
       agent: {
+        language: 'en',
         listen: {
           provider: {
             type: 'deepgram',
@@ -99,34 +93,23 @@ wss.on('connection', async (fsSocket, req) => {
         speak: {
           provider: {
             type: 'deepgram',
-            model: 'aura-asteria-en'
+            model: 'aura-2-thalia-en'
           }
-        }
+        },
+        greeting: 'Hello! How can I help you today?'
       }
     });
     
-    // connectionState.agentReady = true;
+    connectionState.agentReady = true;
     console.log(`Agent ready for ${connectionId}`);
   });
 
   dgAgent.on('SettingsApplied', (data: any) => {
     console.log(`Settings applied for ${connectionId}:`, data);
-    connectionState.agentReady = true;
-    console.log(`Agent ready for ${connectionId}`);
-    
-    // Start keep-alive mechanism for the agent connection (v1 API)
-    connectionState.keepAliveInterval = setInterval(() => {
-      try {
-        dgAgent.keepAlive();
-        console.log(`Sent keep-alive to agent ${connectionId}`);
-      } catch (error) {
-        console.error(`Error sending keep-alive to agent ${connectionId}:`, error);
-      }
-    }, 8000);
   });
 
   // Forward agent audio back to FreeSWITCH
-  dgAgent.on('audio', (audioBuffer: Buffer) => {
+  dgAgent.on(AgentEvents.Audio, (audioBuffer: Buffer) => {
     if (fsSocket.readyState === fsSocket.OPEN) {
       try {
         fsSocket.send(audioBuffer, { binary: true });
@@ -140,31 +123,20 @@ wss.on('connection', async (fsSocket, req) => {
     }
   });
 
-  dgAgent.on('userStartedSpeaking', () => {
+  dgAgent.on(AgentEvents.UserStartedSpeaking, () => {
     console.log(`User started speaking ${connectionId}`);
   });
 
-  dgAgent.on('agentStartedSpeaking', (data: any) => {
-    console.log(`Agent started speaking ${connectionId}, latency: ${data?.total_latency}ms`);
-  });
-
-  dgAgent.on('conversationText', (message: { role: string; content: string }) => {
+  dgAgent.on(AgentEvents.ConversationText, (message: { role: string; content: string }) => {
     console.log(`${connectionId} - ${message.role}: ${message.content}`);
   });
 
-  dgAgent.on('error', (error: Error) => {
+  dgAgent.on(AgentEvents.Error, (error: Error) => {
     console.error(`Agent error for ${connectionId}:`, error);
   });
 
-  dgAgent.on('close', () => {
+  dgAgent.on(AgentEvents.Close, () => {
     console.log(`Agent connection closed for ${connectionId}`);
-    
-    // Clean up keep-alive interval
-    if (connectionState.keepAliveInterval) {
-      clearInterval(connectionState.keepAliveInterval);
-      console.log(`Cleared keep-alive interval for ${connectionId}`);
-    }
-    
     if (fsSocket.readyState === fsSocket.OPEN) {
       fsSocket.close();
     }
@@ -172,12 +144,10 @@ wss.on('connection', async (fsSocket, req) => {
 
   // Handle incoming audio from FreeSWITCH
   fsSocket.on('message', (audioData: Buffer) => {
-    if (audioData.length === 0) return; // drop empties
     if (!connectionState.agentReady) {
-      console.log('Holding audio, agent not ready');
+      // console.log(`Received ${audioData.length} bytes but agent not ready for ${connectionId}`);
       return;
-    };
-  
+    }
 
     // Validate frame size (should be multiples of bytes_per_sample)
     if (audioData.length % AUDIO_CONFIG.bytes_per_sample !== 0) {
@@ -198,14 +168,8 @@ wss.on('connection', async (fsSocket, req) => {
     }
   });
 
-  fsSocket.on('close', (code: number, reason: Buffer) => {
-    console.log(`FS closed ${connectionId}: code=${code}, reason=${reason.toString()}`);
-    
-    // Clean up keep-alive interval
-    if (connectionState.keepAliveInterval) {
-      clearInterval(connectionState.keepAliveInterval);
-      console.log(`Cleared keep-alive interval for ${connectionId}`);
-    }
+  fsSocket.on('close', (code: number, reason: string) => {
+    console.log(`FreeSWITCH connection closed ${connectionId}: ${code} ${reason}`);
     
     // Clean up agent connection
     if (dgAgent) {
