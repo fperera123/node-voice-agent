@@ -12,34 +12,26 @@ if (!DEEPGRAM_API_KEY) {
   process.exit(1);
 }
 
-// Audio configuration - must match FreeSWITCH call codec (8kHz PCMU)
+// 🎵 BUFFERED AUDIO CONFIGURATION
+// Collects audio chunks until agent finishes speaking for better quality
 const AUDIO_CONFIG = {
   encoding: 'linear16' as const,
-  sample_rate: 8000,  // Match FreeSWITCH codec rate
-  channels: 1,
-  bytes_per_sample: 2
+  sample_rate: 8000,  // Match FreeSWITCH codec rate (8kHz PCMU)
+  channels: 1,        // Mono audio
+  bytes_per_sample: 2 // 16-bit samples = 2 bytes per sample
 };
-
-// Configurable audio buffer duration (in milliseconds)
-// Change this value to adjust buffer size: 20ms, 40ms, 60ms, etc.
-const AUDIO_BUFFER_DURATION_MS = 1000;
 
 const deepgram = createClient(DEEPGRAM_API_KEY);
 
-// Create HTTP server for WebSocket upgrade
+// Create HTTP server optimized for real-time audio streaming
 const server = createServer();
 const wss = new WebSocketServer({ 
   server, 
   path: '/fs',
-  perMessageDeflate: false  // Disable compression for audio streaming
+  perMessageDeflate: false,    // Critical: No compression for real-time audio
+  maxPayload: 2 * 1024 * 1024, // 2MB max payload for large audio chunks
+  backlog: 511                 // Increase connection queue
 });
-
-// Audio buffering configuration - calculated based on configurable duration
-const AUDIO_BUFFER_CONFIG = {
-  duration_ms: AUDIO_BUFFER_DURATION_MS,
-  // Calculate buffer size: sample_rate * (duration_ms/1000) * bytes_per_sample * channels
-  target_buffer_size: Math.floor(AUDIO_CONFIG.sample_rate * (AUDIO_BUFFER_DURATION_MS / 1000) * AUDIO_CONFIG.bytes_per_sample * AUDIO_CONFIG.channels)
-};
 
 // Track active connections
 const connections = new Map<string, {
@@ -47,16 +39,27 @@ const connections = new Map<string, {
   dgAgent: any;
   agentReady: boolean;
   startTime: number;
-  audioBuffer: Buffer;
+  audioBuffer: Buffer[];
+  audioStats: {
+    totalBytes: number;
+    totalFrames: number;
+    lastLogTime: number;
+    streamedChunks: number;
+  };
 }>();
 
 wss.on('connection', async (fsSocket, req) => {
   const connectionId = `${req.socket.remoteAddress}:${req.socket.remotePort}:${Date.now()}`;
-  console.log(`\n=== NEW CONNECTION ===`);
-  console.log(`FreeSWITCH connection ${connectionId} established`);
-  console.log(`Request URL: ${req.url}`);
-  console.log(`Request headers:`, req.headers);
-  console.log(`========================\n`);
+  console.log(`\n🔗 New FreeSWITCH connection: ${connectionId}`);
+  console.log(`📍 URL: ${req.url}`);
+  
+  // 🚀 CRITICAL: Configure socket for real-time streaming
+  try {
+    (fsSocket as any)._socket?.setNoDelay?.(true);  // Disable Nagle's algorithm for immediate sending
+    (fsSocket as any)._socket?.setKeepAlive?.(true, 30000); // Keep connection alive
+  } catch (e) {
+    // Ignore if not supported
+  }
 
   // Create Deepgram agent connection
   const dgAgent = deepgram.agent();
@@ -66,20 +69,28 @@ wss.on('connection', async (fsSocket, req) => {
     dgAgent,
     agentReady: false,
     startTime: Date.now(),
-    audioBuffer: Buffer.alloc(0)
+    audioBuffer: [] as Buffer[],
+    audioStats: {
+      totalBytes: 0,
+      totalFrames: 0,
+      lastLogTime: Date.now(),
+      streamedChunks: 0
+    }
   };
   
   connections.set(connectionId, connectionState);
 
+
+
   // Setup Deepgram agent event handlers
   dgAgent.on(AgentEvents.Open, () => {
-    console.log(`Deepgram agent connected for ${connectionId}`);
+    console.log(`🤖 Deepgram agent connected`);
   });
 
   dgAgent.on('Welcome', (data: any) => {
     console.log(`🚀 Agent ready for conversation`);
     
-    // Configure agent with audio settings matching FreeSWITCH
+    // Configure agent for optimal real-time performance
     dgAgent.configure({
       audio: {
         input: {
@@ -97,7 +108,7 @@ wss.on('connection', async (fsSocket, req) => {
         listen: {
           provider: {
             type: 'deepgram',
-            model: 'nova-3'
+            model: 'nova-2'  // Faster than nova-3 for real-time
           }
         },
         think: {
@@ -105,7 +116,7 @@ wss.on('connection', async (fsSocket, req) => {
             type: 'open_ai',
             model: 'gpt-4o-mini'
           },
-          prompt: 'You are a friendly AI assistant for our phone system. Keep responses brief and natural since this is a phone conversation.'
+          prompt: 'You are a helpful phone assistant. Keep responses very brief and conversational - under 20 words when possible.'
         },
         speak: {
           provider: {
@@ -113,54 +124,94 @@ wss.on('connection', async (fsSocket, req) => {
             model: 'aura-2-thalia-en'
           }
         },
-        greeting: 'Hello! How can I help you today?'
+        greeting: 'Hi! How can I help you?'
       }
     });
     
     connectionState.agentReady = true;
-    console.log(`Agent ready for ${connectionId}`);
   });
 
   dgAgent.on('SettingsApplied', (data: any) => {
     console.log(`⚙️  Agent configuration applied`);
   });
 
-  // Send Deepgram audio responses to FreeSWITCH in 20ms chunks
+  // 🎵 BUFFERED STREAMING: Collect audio chunks until agent finishes speaking
   dgAgent.on(AgentEvents.Audio, (audioBuffer: Buffer) => {
-    if (fsSocket.readyState === fsSocket.OPEN) {
-      try {
-        console.log(`🔊 Deepgram audio received: ${audioBuffer.length} bytes`);
-        
-        // Add new audio data to the connection's buffer
-        connectionState.audioBuffer = Buffer.concat([connectionState.audioBuffer, audioBuffer]);
-        
-        // Send audio in configured duration chunks
-        while (connectionState.audioBuffer.length >= AUDIO_BUFFER_CONFIG.target_buffer_size) {
-          // Extract exactly the configured duration worth of audio
-          const chunkToSend = connectionState.audioBuffer.subarray(0, AUDIO_BUFFER_CONFIG.target_buffer_size);
-          
-          // Remove sent chunk from buffer
-          connectionState.audioBuffer = connectionState.audioBuffer.subarray(AUDIO_BUFFER_CONFIG.target_buffer_size);
-          
-          console.log(`🔊 Sending ${AUDIO_BUFFER_CONFIG.duration_ms}ms audio chunk: ${chunkToSend.length} bytes`);
-          
-          const audioResponse = {
-            type: "streamAudio",
-            data: {
-              audioDataType: "raw",
-              sampleRate: AUDIO_CONFIG.sample_rate,
-              audioData: chunkToSend.toString('base64')
-            }
-          };
-          
-          fsSocket.send(JSON.stringify(audioResponse));
-        }
-        
-      } catch (error) {
-        console.error(`Error sending Deepgram audio to FS ${connectionId}:`, error);
+    // Skip if connection is not ready
+    if (fsSocket.readyState !== fsSocket.OPEN || !connectionState.agentReady) {
+      return;
+    }
+
+    try {
+      // Buffer the audio chunk
+      connectionState.audioBuffer.push(audioBuffer);
+      
+      // Update stats (non-blocking)
+      connectionState.audioStats.streamedChunks += 1;
+      connectionState.audioStats.totalBytes += audioBuffer.length;
+      
+      // Log buffering progress
+      const now = Date.now();
+      if (now - connectionState.audioStats.lastLogTime > 2000) {
+        console.log(`🎵 Buffering audio: ${connectionState.audioBuffer.length} chunks (${connectionState.audioStats.totalBytes} bytes total)`);
+        connectionState.audioStats.lastLogTime = now;
       }
+      
+    } catch (error) {
+      console.error(`❌ Audio buffering error:`, error);
     }
   });
+
+  // Send complete buffered audio when agent finishes speaking
+  function sendBufferedAudio() {
+    if (connectionState.audioBuffer.length === 0) {
+      console.log(`⚠️  No audio chunks to send`);
+      return;
+    }
+
+    if (fsSocket.readyState === fsSocket.OPEN) {
+      try {
+        // Combine all buffered audio chunks
+        const completeAudio = Buffer.concat(connectionState.audioBuffer);
+        console.log(`🔊 Sending complete audio: ${completeAudio.length} bytes from ${connectionState.audioBuffer.length} chunks`);
+        
+        // Optional: Add a very short beep prefix for audio clarity
+        const beepDuration = 0.02;
+        const beepSamples = AUDIO_CONFIG.sample_rate * beepDuration;
+        const beepBuffer = Buffer.alloc(beepSamples * 2);
+        
+        for (let i = 0; i < beepSamples; i++) {
+          const sample = Math.sin(2 * Math.PI * 800 * i / AUDIO_CONFIG.sample_rate) * 8191;
+          beepBuffer.writeInt16LE(sample, i * 2);
+        }
+        
+        // Combine beep + complete audio
+        const finalAudio = Buffer.concat([beepBuffer, completeAudio]);
+        
+        const durationSeconds = (finalAudio.length / 2) / AUDIO_CONFIG.sample_rate;
+        console.log(`🎵 Final audio: ${finalAudio.length} bytes, ${durationSeconds.toFixed(2)} seconds`);
+        
+        // Send in JSON format for mod_audio_stream
+        const audioResponse = {
+          type: "streamAudio",
+          data: {
+            audioDataType: "raw",
+            sampleRate: AUDIO_CONFIG.sample_rate,
+            audioData: finalAudio.toString('base64')
+          }
+        };
+        
+        fsSocket.send(JSON.stringify(audioResponse));
+        console.log(`📤 Sent complete audio response to FreeSWITCH`);
+        
+        // Clear buffer for next response
+        connectionState.audioBuffer = [];
+        
+      } catch (error) {
+        console.error(`❌ Error sending buffered audio:`, error);
+      }
+    }
+  }
 
   dgAgent.on(AgentEvents.UserStartedSpeaking, () => {
     console.log(`🎤 User started speaking...`);
@@ -177,28 +228,12 @@ wss.on('connection', async (fsSocket, req) => {
   });
 
   dgAgent.on(AgentEvents.AgentStartedSpeaking, () => {
-    console.log(`🤖 Agent is responding...`);
+    console.log(`🤖 Agent started speaking - buffering audio...`);
   });
 
   dgAgent.on(AgentEvents.AgentAudioDone, () => {
-    console.log(`✅ Agent finished speaking\n`);
-    
-    // Send any remaining buffered audio when agent finishes speaking
-    if (connectionState.audioBuffer.length > 0 && fsSocket.readyState === fsSocket.OPEN) {
-      console.log(`🔊 Sending final audio chunk: ${connectionState.audioBuffer.length} bytes`);
-      
-      const audioResponse = {
-        type: "streamAudio",
-        data: {
-          audioDataType: "raw",
-          sampleRate: AUDIO_CONFIG.sample_rate,
-          audioData: connectionState.audioBuffer.toString('base64')
-        }
-      };
-      
-      fsSocket.send(JSON.stringify(audioResponse));
-      connectionState.audioBuffer = Buffer.alloc(0); // Clear buffer
-    }
+    console.log(`✅ Agent finished speaking - sending buffered audio`);
+    sendBufferedAudio();
   });
 
   dgAgent.on(AgentEvents.Error, (error: Error) => {
@@ -212,15 +247,31 @@ wss.on('connection', async (fsSocket, req) => {
     }
   });
 
-  // Handle incoming audio from FreeSWITCH
-  fsSocket.on('message', (audioData: Buffer) => {
+  // Handle incoming messages from FreeSWITCH (binary PCM or JSON)
+  fsSocket.on('message', (data: Buffer | string) => {
     if (!connectionState.agentReady) {
       return;
     }
 
+    // Check if this is a text message (JSON) or binary audio data
+    if (typeof data === 'string' || (Buffer.isBuffer(data) && data.length > 0 && data[0] === 0x7B)) {
+      // This looks like JSON (starts with '{' = 0x7B)
+      try {
+        const textData = typeof data === 'string' ? data : data.toString('utf8');
+        const jsonData = JSON.parse(textData);
+        console.log(`📨 Received JSON from FreeSWITCH:`, jsonData);
+        return;
+      } catch (error) {
+        console.warn(`⚠️  Failed to parse JSON message:`, error);
+      }
+    }
+
+    // Handle binary PCM audio data
+    const audioData = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    
     // Validate frame size (should be multiples of bytes_per_sample)
     if (audioData.length % AUDIO_CONFIG.bytes_per_sample !== 0) {
-      console.warn(`⚠️  Invalid frame size: ${audioData.length} bytes`);
+      console.warn(`⚠️  Invalid PCM frame size: ${audioData.length} bytes`);
       return;
     }
 
@@ -228,13 +279,27 @@ wss.on('connection', async (fsSocket, req) => {
       // Convert Buffer to ArrayBuffer for Deepgram SDK compatibility
       const arrayBuffer = audioData.buffer.slice(audioData.byteOffset, audioData.byteOffset + audioData.byteLength);
       dgAgent.send(arrayBuffer);
+      
+      // Update audio statistics
+      connectionState.audioStats.totalBytes += audioData.length;
+      connectionState.audioStats.totalFrames += 1;
+      
+      // Log aggregated stats every 10 seconds instead of every frame
+      const now = Date.now();
+      if (now - connectionState.audioStats.lastLogTime > 10000) {
+        const avgFrameSize = Math.round(connectionState.audioStats.totalBytes / connectionState.audioStats.totalFrames);
+        const durationSeconds = ((now - connectionState.startTime) / 1000).toFixed(1);
+        console.log(`🎤 Audio stats: ${connectionState.audioStats.totalFrames} frames, ${connectionState.audioStats.totalBytes} bytes total (avg ${avgFrameSize} bytes/frame) - ${durationSeconds}s session`);
+        connectionState.audioStats.lastLogTime = now;
+      }
     } catch (error) {
       console.error(`❌ Error forwarding audio to agent:`, error);
     }
   });
 
   fsSocket.on('close', (code: number, reason: string) => {
-    console.log(`FreeSWITCH connection closed ${connectionId}: ${code} ${reason}`);
+    const sessionDuration = ((Date.now() - connectionState.startTime) / 1000).toFixed(1);
+    console.log(`🔌 Connection closed: ${code} ${reason} (${sessionDuration}s session)`);
     
     // Clean up agent connection
     if (dgAgent) {
@@ -242,11 +307,10 @@ wss.on('connection', async (fsSocket, req) => {
     }
     
     connections.delete(connectionId);
-    console.log(`Cleaned up connection ${connectionId}`);
   });
 
   fsSocket.on('error', (error: Error) => {
-    console.error(`FreeSWITCH WebSocket error ${connectionId}:`, error);
+    console.error(`❌ WebSocket error:`, error);
   });
 
   // Send ping periodically to keep connection alive
@@ -274,14 +338,13 @@ server.on('request', (req, res) => {
   }
 });
 
-const PORT = process.env.BRIDGE_PORT || 7443;
+const PORT = process.env.BRIDGE_PORT || 7001;
 
 server.listen(PORT, () => {
   console.log(`FreeSWITCH bridge server listening on port ${PORT}`);
   console.log(`WebSocket endpoint: ws://localhost:${PORT}/fs`);
   console.log(`Health check: http://localhost:${PORT}/health`);
   console.log(`Audio format: ${AUDIO_CONFIG.encoding} ${AUDIO_CONFIG.sample_rate}Hz ${AUDIO_CONFIG.channels}ch`);
-  console.log(`Audio buffer: ${AUDIO_BUFFER_CONFIG.duration_ms}ms chunks (${AUDIO_BUFFER_CONFIG.target_buffer_size} bytes)`);
 });
 
 // Graceful shutdown
