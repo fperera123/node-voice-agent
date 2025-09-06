@@ -12,8 +12,8 @@ if (!DEEPGRAM_API_KEY) {
   process.exit(1);
 }
 
-// 🎵 BUFFERED AUDIO CONFIGURATION
-// Collects audio chunks until agent finishes speaking for better quality
+// 🎵 REAL-TIME STREAMING CONFIGURATION
+// Streams audio chunks immediately for v1.03 compatibility
 const AUDIO_CONFIG = {
   encoding: 'linear16' as const,
   sample_rate: 8000,  // Match FreeSWITCH codec rate (8kHz PCMU)
@@ -39,7 +39,6 @@ const connections = new Map<string, {
   dgAgent: any;
   agentReady: boolean;
   startTime: number;
-  audioBuffer: Buffer[];
   audioStats: {
     totalBytes: number;
     totalFrames: number;
@@ -52,6 +51,9 @@ wss.on('connection', async (fsSocket, req) => {
   const connectionId = `${req.socket.remoteAddress}:${req.socket.remotePort}:${Date.now()}`;
   console.log(`\n🔗 New FreeSWITCH connection: ${connectionId}`);
   console.log(`📍 URL: ${req.url}`);
+  
+  // 🚀 v1.0.3: Log connection headers for debugging
+  console.log(`📋 Connection headers:`, req.headers);
   
   // 🚀 CRITICAL: Configure socket for real-time streaming
   try {
@@ -69,7 +71,6 @@ wss.on('connection', async (fsSocket, req) => {
     dgAgent,
     agentReady: false,
     startTime: Date.now(),
-    audioBuffer: [] as Buffer[],
     audioStats: {
       totalBytes: 0,
       totalFrames: 0,
@@ -114,9 +115,9 @@ wss.on('connection', async (fsSocket, req) => {
         think: {
           provider: {
             type: 'open_ai',
-            model: 'gpt-4o-mini'
+            model: 'gpt-4o'
           },
-          prompt: 'You are a helpful phone assistant. Keep responses very brief and conversational - under 20 words when possible.'
+          prompt: 'You are a phone assistant for CallerTechnologies. Your job is to help callers in a friendly, conversational tone. Always keep responses short and natural, under 20 words. You should only provide information, answers, or support about CallerTechnologies’ offerings, which include VoIP phone system, caller insights (demographics, scoring, analytics), automated marketing (ads, follow-ups, campaigns), and sales coaching and performance tools. If a caller asks about anything outside these areas, you must politely decline. Never guess or provide unrelated info. Instead, briefly say you can’t help with that and guide the caller back to CallerTechnologies’ services. Do not make long speeches or explanations. Keep your responses quick, clear, and customer-focused.'
         },
         speak: {
           provider: {
@@ -135,7 +136,8 @@ wss.on('connection', async (fsSocket, req) => {
     console.log(`⚙️  Agent configuration applied`);
   });
 
-  // 🎵 BUFFERED STREAMING: Collect audio chunks until agent finishes speaking
+  // 🎵 REAL-TIME STREAMING: Send audio chunks immediately for v1.03 compatibility
+  // mod_audio_stream v1.03 supports raw binary streaming without JSON wrapper
   dgAgent.on(AgentEvents.Audio, (audioBuffer: Buffer) => {
     // Skip if connection is not ready
     if (fsSocket.readyState !== fsSocket.OPEN || !connectionState.agentReady) {
@@ -143,75 +145,38 @@ wss.on('connection', async (fsSocket, req) => {
     }
 
     try {
-      // Buffer the audio chunk
-      connectionState.audioBuffer.push(audioBuffer);
+      console.log(`🎵 DEBUG: Received audio from Deepgram - ${audioBuffer.length} bytes`);
+      
+      // 🚀 v1.0.3: Try JSON format first for debugging
+      const base64Audio = audioBuffer.toString('base64');
+      const jsonMessage = {
+        type: 'streamAudio',
+        data: {
+          audioDataType: 'raw',
+          sampleRate: 8000, // Match FreeSWITCH expectation
+          audioData: base64Audio
+        }
+      };
+      
+      console.log(`📤 Sending JSON message: type=${jsonMessage.type}, dataLength=${base64Audio.length}, sampleRate=${jsonMessage.data.sampleRate}`);
+      fsSocket.send(JSON.stringify(jsonMessage));
       
       // Update stats (non-blocking)
       connectionState.audioStats.streamedChunks += 1;
       connectionState.audioStats.totalBytes += audioBuffer.length;
       
-      // Log buffering progress
+      // Log streaming progress
       const now = Date.now();
       if (now - connectionState.audioStats.lastLogTime > 2000) {
-        console.log(`🎵 Buffering audio: ${connectionState.audioBuffer.length} chunks (${connectionState.audioStats.totalBytes} bytes total)`);
+        console.log(`🎵 Streaming audio: ${connectionState.audioStats.streamedChunks} chunks (${connectionState.audioStats.totalBytes} bytes total)`);
         connectionState.audioStats.lastLogTime = now;
       }
       
     } catch (error) {
-      console.error(`❌ Audio buffering error:`, error);
+      console.error(`❌ Audio streaming error:`, error);
     }
   });
 
-  // Send complete buffered audio when agent finishes speaking
-  function sendBufferedAudio() {
-    if (connectionState.audioBuffer.length === 0) {
-      console.log(`⚠️  No audio chunks to send`);
-      return;
-    }
-
-    if (fsSocket.readyState === fsSocket.OPEN) {
-      try {
-        // Combine all buffered audio chunks
-        const completeAudio = Buffer.concat(connectionState.audioBuffer);
-        console.log(`🔊 Sending complete audio: ${completeAudio.length} bytes from ${connectionState.audioBuffer.length} chunks`);
-        
-        // Optional: Add a very short beep prefix for audio clarity
-        const beepDuration = 0.02;
-        const beepSamples = AUDIO_CONFIG.sample_rate * beepDuration;
-        const beepBuffer = Buffer.alloc(beepSamples * 2);
-        
-        for (let i = 0; i < beepSamples; i++) {
-          const sample = Math.sin(2 * Math.PI * 800 * i / AUDIO_CONFIG.sample_rate) * 8191;
-          beepBuffer.writeInt16LE(sample, i * 2);
-        }
-        
-        // Combine beep + complete audio
-        const finalAudio = Buffer.concat([beepBuffer, completeAudio]);
-        
-        const durationSeconds = (finalAudio.length / 2) / AUDIO_CONFIG.sample_rate;
-        console.log(`🎵 Final audio: ${finalAudio.length} bytes, ${durationSeconds.toFixed(2)} seconds`);
-        
-        // Send in JSON format for mod_audio_stream
-        const audioResponse = {
-          type: "streamAudio",
-          data: {
-            audioDataType: "raw",
-            sampleRate: AUDIO_CONFIG.sample_rate,
-            audioData: finalAudio.toString('base64')
-          }
-        };
-        
-        fsSocket.send(JSON.stringify(audioResponse));
-        console.log(`📤 Sent complete audio response to FreeSWITCH`);
-        
-        // Clear buffer for next response
-        connectionState.audioBuffer = [];
-        
-      } catch (error) {
-        console.error(`❌ Error sending buffered audio:`, error);
-      }
-    }
-  }
 
   dgAgent.on(AgentEvents.UserStartedSpeaking, () => {
     console.log(`🎤 User started speaking...`);
@@ -228,12 +193,11 @@ wss.on('connection', async (fsSocket, req) => {
   });
 
   dgAgent.on(AgentEvents.AgentStartedSpeaking, () => {
-    console.log(`🤖 Agent started speaking - buffering audio...`);
+    console.log(`🤖 Agent started speaking - streaming audio in real-time...`);
   });
 
   dgAgent.on(AgentEvents.AgentAudioDone, () => {
-    console.log(`✅ Agent finished speaking - sending buffered audio`);
-    sendBufferedAudio();
+    console.log(`✅ Agent finished speaking - real-time streaming complete`);
   });
 
   dgAgent.on(AgentEvents.Error, (error: Error) => {
@@ -260,6 +224,29 @@ wss.on('connection', async (fsSocket, req) => {
         const textData = typeof data === 'string' ? data : data.toString('utf8');
         const jsonData = JSON.parse(textData);
         console.log(`📨 Received JSON from FreeSWITCH:`, jsonData);
+        
+        // 🚀 v1.0.3: Handle mod_audio_stream events
+        if (jsonData.status) {
+          switch (jsonData.status) {
+            case 'connected':
+              console.log(`🔗 mod_audio_stream connected successfully`);
+              break;
+            case 'disconnected':
+              console.log(`🔌 mod_audio_stream disconnected: ${jsonData.message?.reason || 'Unknown reason'}`);
+              break;
+            case 'error':
+              console.error(`❌ mod_audio_stream error: ${jsonData.message?.error || 'Unknown error'}`);
+              break;
+          }
+        }
+        
+        // Handle playback events from v1.0.3
+        if (jsonData.type === 'streamAudio' && jsonData.data) {
+          console.log(`🎵 Received audio playback request from mod_audio_stream`);
+          // The audio will be automatically played by mod_audio_stream v1.0.3
+          // No additional action needed - this is handled by the module
+        }
+        
         return;
       } catch (error) {
         console.warn(`⚠️  Failed to parse JSON message:`, error);
