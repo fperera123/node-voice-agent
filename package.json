@@ -12,6 +12,8 @@
     "freeswitch:dev": "ts-node-dev --respawn src/freeswitchBridge.ts",
     "serve": "ts-node src/serve.ts",
     "serve:dev": "ts-node-dev --respawn src/serve.ts",
+    "start:all": "ts-node src/manager.ts start",
+    "stop:all": "ts-node src/manager.ts stop",
     "test": "jest",
     "test:bridge": "node scripts/test-bridge.js",
     "test:freeswitch": "node scripts/test-freeswitch-bridge.js",
