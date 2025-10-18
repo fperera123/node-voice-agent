@@ -97,7 +97,7 @@
                 addLog('Starting audio test...');
                 
                 // Connect to bridge WebSocket
-                ws = new WebSocket('wss://1511dcd7ed65.ngrok-free.app/fs');
+                ws = new WebSocket('ws://localhost:7001/fs');
                 
                 ws.onopen = async () => {
                     updateStatus('Connected - Getting microphone...', 'recording');

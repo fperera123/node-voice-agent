@@ -8,6 +8,8 @@
     "start": "ts-node src/index.ts",
     "bridge": "ts-node src/bridge.ts",
     "bridge:dev": "ts-node-dev --respawn src/bridge.ts",
+    "serve": "ts-node src/serve.ts",
+    "serve:dev": "ts-node-dev --respawn src/serve.ts",
     "test": "jest",
     "test:bridge": "node scripts/test-bridge.js",
     "dev": "ts-node-dev --respawn src/index.ts"

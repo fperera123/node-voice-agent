@@ -67,12 +67,57 @@ This application can be modify as needed by using the [app-requirements.mdc](.cu
 3. Add the necessary configuration settings in the file.
 4. You can refer to the MDC file used to help build this starter application by reviewing  [app-requirements.mdc](.cursor/rules/app-requirements.mdc)
 
+## FreeSWITCH Bridge
+
+This project includes a FreeSWITCH bridge for real-time audio streaming with Deepgram's Voice Agent API. The bridge supports audio recording and logging functionality.
+
+### Running the FreeSWITCH Bridge
+
+Start the FreeSWITCH bridge with:
+
+```bash
+npm run freeswitch
+```
+
+Or run in development mode with auto-restart:
+
+```bash
+npm run freeswitch:dev
+```
+
+### Bridge Features
+
+- **Real-time Audio Streaming**: Streams audio chunks immediately for v1.03 compatibility
+- **Audio Recording**: Records all audio output to `tmp/audio_logs/` directory
+- **WebSocket Endpoint**: `ws://localhost:5003/voice/fs/v1`
+- **Health Check**: `http://localhost:5003/health`
+
+### Testing the Bridge
+
+Test the FreeSWITCH bridge with:
+
+```bash
+npm run test:freeswitch
+```
+
+This will:
+- Connect to the bridge WebSocket endpoint
+- Send test audio data
+- Verify audio logging functionality
+- Display created audio log files
+
 ## Testing
 
 Test the application with:
 
 ```bash
 npm run test
+```
+
+Test the original bridge with:
+
+```bash
+npm run test:bridge
 ```
 
 ## Getting Help
