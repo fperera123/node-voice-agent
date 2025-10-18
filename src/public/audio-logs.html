@@ -364,7 +364,7 @@
                         <a href="/tmp/audio_logs/${file.name}" class="btn btn-primary" download>
                             📥 Download
                         </a>
-                        <button class="btn btn-secondary" onclick="playAudio('${file.name}')">
+                        <button class="btn btn-secondary" onclick="playAudio('${file.name}', this)">
                             ▶️ Play
                         </button>
                         <button class="btn btn-danger" onclick="deleteFile('${file.name}')">
@@ -434,11 +434,62 @@
             }
         }
         
-        function playAudio(filename) {
-            const audio = new Audio(`/tmp/audio_logs/${filename}`);
-            audio.play().catch(e => {
+        let currentAudio = null;
+        let currentPlayingButton = null;
+
+        function playAudio(filename, button) {
+            // If this is the same file that's currently playing, stop it
+            if (currentAudio && currentAudio.src.includes(filename)) {
+                stopAudio();
+                return;
+            }
+            
+            // If a different file is playing, stop it first
+            if (currentAudio) {
+                stopAudio();
+            }
+            
+            // Start playing the new file
+            currentAudio = new Audio(`/tmp/audio_logs/${filename}`);
+            currentPlayingButton = button;
+            
+            // Update button to show stop state
+            button.innerHTML = '⏹️ Stop';
+            button.classList.remove('btn-secondary');
+            button.classList.add('btn-danger');
+            
+            currentAudio.play().catch(e => {
                 alert('Error playing audio: ' + e.message);
+                resetButton();
             });
+            
+            // Reset button when audio ends
+            currentAudio.addEventListener('ended', () => {
+                resetButton();
+            });
+            
+            // Reset button on error
+            currentAudio.addEventListener('error', () => {
+                resetButton();
+            });
+        }
+        
+        function stopAudio() {
+            if (currentAudio) {
+                currentAudio.pause();
+                currentAudio.currentTime = 0;
+                currentAudio = null;
+            }
+            resetButton();
+        }
+        
+        function resetButton() {
+            if (currentPlayingButton) {
+                currentPlayingButton.innerHTML = '▶️ Play';
+                currentPlayingButton.classList.remove('btn-danger');
+                currentPlayingButton.classList.add('btn-secondary');
+                currentPlayingButton = null;
+            }
         }
         
         async function deleteFile(filename) {
