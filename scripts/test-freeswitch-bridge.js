@@ -64,6 +64,13 @@ ws.on('message', (data) => {
   if (typeof data === 'string' || (Buffer.isBuffer(data) && data.length > 0 && data[0] === 0x7B)) {
     try {
       const jsonData = JSON.parse(data.toString());
+      
+      // Handle heartbeat messages silently
+      if (jsonData.type === 'heartbeat') {
+        console.log('💓 Heartbeat received');
+        return;
+      }
+      
       console.log('📨 JSON message:', jsonData);
     } catch (error) {
       console.log('📨 Text message:', data.toString());

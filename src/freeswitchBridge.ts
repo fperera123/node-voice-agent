@@ -194,7 +194,7 @@ wss.on('connection', async (fsSocket, req) => {
             type: 'open_ai',
             model: 'gpt-4o'
           },
-          prompt: 'You are a phone assistant for CallerTechnologies. Your job is to help callers in a friendly, conversational tone. Always keep responses short and natural, under 20 words. You should only provide information, answers, or support about CallerTechnologies' offerings, which include VoIP phone system, caller insights (demographics, scoring, analytics), automated marketing (ads, follow-ups, campaigns), and sales coaching and performance tools. If a caller asks about anything outside these areas, you must politely decline. Never guess or provide unrelated info. Instead, briefly say you can't help with that and guide the caller back to CallerTechnologies' services. Do not make long speeches or explanations. Keep your responses quick, clear, and customer-focused.'
+          prompt: 'Start Greeting with "Hi! How can I help you?"'
         },
         speak: {
           provider: {
@@ -332,6 +332,12 @@ wss.on('connection', async (fsSocket, req) => {
           // No additional action needed - this is handled by the module
         }
         
+        // Handle heartbeat messages (ignore them, just for connection keep-alive)
+        if (jsonData.type === 'heartbeat') {
+          // Silently acknowledge heartbeat to keep connection alive
+          return;
+        }
+        
         return;
       } catch (error) {
         console.warn(`⚠️  Failed to parse JSON message:`, error);
@@ -387,7 +393,13 @@ wss.on('connection', async (fsSocket, req) => {
   });
 
   fsSocket.on('error', (error: Error) => {
-    console.error(`❌ WebSocket error:`, error);
+    console.error(`❌ WebSocket error for ${connectionId}:`, error);
+    
+    // Try to reconnect if it's a connection error
+    if (error.message.includes('ECONNRESET') || error.message.includes('EPIPE')) {
+      console.log(`🔄 Attempting to recover connection ${connectionId}...`);
+      // The connection will be cleaned up and a new one can be established
+    }
   });
 
   // Send ping periodically to keep connection alive
@@ -397,7 +409,47 @@ wss.on('connection', async (fsSocket, req) => {
     } else {
       clearInterval(pingInterval);
     }
-  }, 30000); // 30 seconds
+  }, 10000); // 10 seconds - more frequent pings
+
+  // Add pong handler to detect connection health
+  fsSocket.on('pong', () => {
+    console.log(`🏓 Pong received for connection ${connectionId}`);
+  });
+
+  // Add connection state monitoring
+  const connectionMonitor = setInterval(() => {
+    if (fsSocket.readyState !== fsSocket.OPEN) {
+      console.log(`⚠️ Connection ${connectionId} is not open, state: ${fsSocket.readyState}`);
+      clearInterval(connectionMonitor);
+    }
+  }, 5000); // Check every 5 seconds
+
+  // Add heartbeat to prevent timeout during audio playback
+  const heartbeatInterval = setInterval(() => {
+    if (fsSocket.readyState === fsSocket.OPEN) {
+      // Send a small heartbeat message to keep connection alive
+      try {
+        fsSocket.send(JSON.stringify({ type: 'heartbeat', timestamp: Date.now() }));
+      } catch (error) {
+        console.error(`❌ Error sending heartbeat for ${connectionId}:`, error);
+        clearInterval(heartbeatInterval);
+      }
+    } else {
+      clearInterval(heartbeatInterval);
+    }
+  }, 5000); // Send heartbeat every 5 seconds
+
+  // Clean up intervals on connection close
+  const originalCloseHandler = fsSocket.listeners('close')[0];
+  fsSocket.removeAllListeners('close');
+  fsSocket.on('close', (code: number, reason: string) => {
+    clearInterval(pingInterval);
+    clearInterval(connectionMonitor);
+    clearInterval(heartbeatInterval);
+    if (originalCloseHandler) {
+      originalCloseHandler(code, reason);
+    }
+  });
 });
 
 // Health check endpoint

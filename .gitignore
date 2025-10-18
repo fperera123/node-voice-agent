@@ -49,3 +49,6 @@ dist/
 
 # pycharm
 .idea
+
+# tmp
+tmp/
